@@ -4,7 +4,7 @@ Applies when a task says to release, cut a version or bump the version. Do not b
 
 ## What changes
 
-A release PR changes exactly two files, as the 0.5.0 and 0.6.0 releases did:
+The version bump touches exactly two files, as the 0.5.0 and 0.6.0 releases did. Stale-doc rewording (see the last section) may ride in the same PR; nothing else may.
 
 - `Cargo.toml`: `version = "X.Y.Z"` in `[package]`.
 - `Cargo.lock`: the `provenance` package entry. Run `cargo check` after editing `Cargo.toml` and commit the result. Do not edit the lock file by hand.
@@ -27,7 +27,7 @@ Every release so far has bumped the minor (0.2.0 to 0.6.0). Until 1.0, a release
 
 ## After the version lands on main
 
-- `.github/workflows/release.yml` tags `vX.Y.Z` and creates the release with generated notes. Do not tag or release by hand. If the tag exists, the workflow does nothing.
+- `.github/workflows/release.yml` tags `vX.Y.Z` and creates the release with generated notes. Do not tag or release by hand. If the GitHub release for that version already exists, the workflow does nothing. It checks for the release, not the tag.
 - Replace the generated notes with the PR body sections: `gh release edit vX.Y.Z --notes-file FILE`.
 - Check that `gh release list` shows `vX.Y.Z` as Latest.
 
