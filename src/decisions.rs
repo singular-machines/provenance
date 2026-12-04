@@ -1,5 +1,5 @@
 //! Explicit reports of implementation choices. No transcript inference or capture.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -429,7 +429,7 @@ fn canonical_repo(repo: &str) -> Result<String> {
 
 fn repository(repo: Option<&str>) -> Result<String> {
     let Some(repo) = repo else {
-        return canonical_repo(&crate::go::current_repo()?);
+        return local_repository();
     };
     let repo = repo.trim().trim_end_matches('/');
     let repo = match repo
@@ -516,7 +516,7 @@ fn github_remote(url: &str) -> Option<String> {
     canonical_repo(path.strip_suffix(".git").unwrap_or(path)).ok()
 }
 
-fn repo_from_remotes(remotes: &str) -> Option<String> {
+fn github_fetch_remotes(remotes: &str) -> Vec<(&str, String)> {
     let mut repos = Vec::new();
     for line in remotes.lines() {
         let mut fields = line.split_whitespace();
@@ -526,21 +526,13 @@ fn repo_from_remotes(remotes: &str) -> Option<String> {
             continue;
         };
         if let Some(repo) = github_remote(url) {
-            if remote == "origin" {
-                return Some(repo);
-            }
-            repos.push(repo);
+            repos.push((remote, repo));
         }
     }
-    repos.sort();
-    repos.dedup();
-    if let [repo] = repos.as_slice() {
-        return Some(repo.clone());
-    }
-    None
+    repos
 }
 
-fn git_repository() -> Result<Option<String>> {
+fn git_remotes() -> Result<String> {
     let output = ProcessCommand::new("git")
         .args(["remote", "-v"])
         .env("LC_ALL", "C")
@@ -549,29 +541,59 @@ fn git_repository() -> Result<Option<String>> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("not a git repository") {
-            return Ok(None);
+            return Ok(String::new());
         }
         bail!(
             "could not read local Git remotes for decision scope: {}",
             safe_text(stderr.trim())
         );
     }
-    Ok(repo_from_remotes(&String::from_utf8_lossy(&output.stdout)))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_repository() -> Result<Option<String>> {
+    let output = git_remotes()?;
+    let remotes = github_fetch_remotes(&output);
+    for preferred in ["upstream", "origin"] {
+        if let Some((_, repo)) = remotes.iter().find(|(name, _)| *name == preferred) {
+            return Ok(Some(repo.clone()));
+        }
+    }
+    let Some((_, repo)) = remotes.first() else {
+        return Ok(None);
+    };
+    Ok(remotes
+        .iter()
+        .all(|(_, other)| other == repo)
+        .then(|| repo.clone()))
 }
 
 fn local_repository() -> Result<String> {
-    git_repository()?.context(
-        "could not infer a GitHub repository here; use `provenance decisions list owner/repo`",
-    )
+    git_repository()?
+        .context("could not infer a GitHub repository here; pass an explicit owner/repo")
 }
 
 fn guidance(store: &Store) -> Result<()> {
-    let Some(repo) = git_repository()? else {
-        return Ok(());
-    };
-    if !store.read()?.enabled(&repo) {
+    let output = git_remotes()?;
+    let remotes = github_fetch_remotes(&output);
+    if remotes.is_empty() {
         return Ok(());
     }
+    let registry = store.read()?;
+    let enabled: BTreeSet<_> = remotes
+        .iter()
+        .map(|(_, repo)| repo.as_str())
+        .filter(|repo| registry.enabled(repo))
+        .collect();
+    if enabled.len() > 1 {
+        bail!(
+            "multiple GitHub fetch repositories have decision recording enabled: {}; use an explicit repository",
+            enabled.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let Some(repo) = enabled.into_iter().next() else {
+        return Ok(());
+    };
     let guide = format!(
         "Provenance decision recording is enabled for {repo}.\n\n\
          Before recording, run `provenance decisions status {repo} --json` and continue only when enabled is true. The owner controls opt-in. If the check or a write is blocked or unavailable, report it and leave the journal alone.\n\n\
@@ -889,6 +911,7 @@ fn print_timeline(
     out: &mut impl Write,
     mut history: ListedHistory<'_>,
     recent: bool,
+    local_scope: bool,
     independent: bool,
     style: &Style,
 ) -> std::io::Result<()> {
@@ -951,11 +974,13 @@ fn print_timeline(
     }
     if let Some(example) = refs.iter().find(|reference| show_ref(reference).is_ok()) {
         writeln!(out)?;
-        layout.print_hint(
-            out,
-            "Details",
-            &format!("provenance decisions show '{example}'"),
-        )?;
+        if local_scope {
+            layout.print_hint(
+                out,
+                "Details",
+                &format!("provenance decisions show '{example}'"),
+            )?;
+        }
         layout.print_hint(
             out,
             "From anywhere",
@@ -1019,6 +1044,7 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
         return stdout_result(print_timeline(
             &mut std::io::stdout().lock(),
             registry.listed_history(&repo, None),
+            true,
             true,
             independent,
             &Style::detect(false),
@@ -1088,6 +1114,7 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
                     &mut out,
                     history,
                     false,
+                    git_repository().ok().flatten().as_deref() == Some(repo.as_str()),
                     independent,
                     &Style::detect(false),
                 ))?;
@@ -1100,11 +1127,9 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
                 Command::Enable { .. } | Command::Disable { .. } => {
                     let enabled = matches!(action, Command::Enable { .. });
                     if enabled {
-                        let [codex, claude] = crate::decision_guidance::install(home).context(
+                        crate::decision_guidance::install(home).context(
                             "decision guidance setup failed; repository recording status is unchanged",
                         )?;
-                        println!("Codex decision guidance: {}", codex.display());
-                        println!("Claude Code decision guidance: {}", claude.display());
                     }
                     if registry.repos.get(&repo) != Some(&enabled) {
                         registry.repos.insert(repo.clone(), enabled);

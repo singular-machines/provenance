@@ -396,6 +396,46 @@ fn cli_enable_installs_unrelated_content_safely_and_guidance_tracks_repository_s
 }
 
 #[test]
+fn cli_enable_prints_manual_guidance_for_symlinked_instruction_files() {
+    use std::os::unix::fs::symlink;
+
+    for relative in [
+        ".codex/AGENTS.md",
+        ".codex/AGENTS.override.md",
+        ".claude/rules/provenance-decisions.md",
+    ] {
+        let f = Fixture::new();
+        let link = f.0.join(relative);
+        let target = f.0.join("managed-instructions.md");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(&target, "Managed instructions\n").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let output = f.ok(&["enable", "owner/repo"]);
+        let warning = String::from_utf8(output.stderr).unwrap();
+        assert!(warning.contains("uses a symlink"));
+        assert!(warning.contains(relative));
+        assert!(warning.contains("run `provenance decisions guidance`"));
+        assert_eq!(fs::read_link(link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(target).unwrap(),
+            "Managed instructions\n"
+        );
+        assert_eq!(f.snapshot("owner/repo")["enabled"], true);
+        let other_harness = if relative.starts_with(".codex") {
+            ".claude/rules/provenance-decisions.md"
+        } else {
+            ".codex/AGENTS.md"
+        };
+        assert!(
+            fs::read_to_string(f.0.join(other_harness))
+                .unwrap()
+                .contains("provenance decisions guidance")
+        );
+    }
+}
+
+#[test]
 fn cli_enable_reports_conflicts_without_changing_opt_in_or_existing_guidance() {
     let f = Fixture::new();
     let codex = f.0.join("model-config");
@@ -691,7 +731,7 @@ fn cli_human_lists_distinguish_empty_disabled_and_filtered_history() {
     assert!(!f.0.join("state").exists());
     let implicit = f.run(&[]);
     assert!(!implicit.status.success());
-    assert!(String::from_utf8_lossy(&implicit.stderr).contains("decisions list owner/repo"));
+    assert!(String::from_utf8_lossy(&implicit.stderr).contains("pass an explicit owner/repo"));
     f.ok(&["enable", repo]);
     let output = f.text(&["list", repo]);
     assert!(output.contains("Recording enabled"));
@@ -719,7 +759,7 @@ fn cli_recent_timeline_uses_local_git_and_lists_the_full_history_on_request() {
     for args in [
         &["init", "-q"][..],
         &["remote", "add", "origin", "git@github.com:Owner/Repo.git"],
-        &["remote", "add", "upstream", "https://github.com/other/repo"],
+        &["remote", "add", "mirror", "https://github.com/other/repo"],
     ] {
         let result = Command::new("git")
             .args(args)
@@ -816,6 +856,64 @@ fn cli_recent_timeline_uses_local_git_and_lists_the_full_history_on_request() {
     assert_eq!(filtered_json["entries"].as_array().unwrap().len(), 11);
     assert_eq!(filtered_json["entries"][10]["what"], "Choice 11");
     assert_eq!(fs::read(dir.join("history.json")).unwrap(), bytes);
+}
+
+#[test]
+fn cli_fork_checkout_uses_upstream_for_implicit_scope_and_checks_all_remotes_for_guidance() {
+    let f = Fixture::new();
+    git(&f.0, &["init", "-q"]);
+    git(
+        &f.0,
+        &["remote", "add", "origin", "https://github.com/me/fork"],
+    );
+    git(
+        &f.0,
+        &["remote", "add", "upstream", "git@github.com:Owner/Repo.git"],
+    );
+    git(
+        &f.0,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "upstream",
+            "https://github.com/me/push-only",
+        ],
+    );
+
+    f.ok(&["enable", "owner/repo"]);
+    f.ok(&["enable", "me/push-only"]);
+    assert!(f.text(&["guidance"]).contains("enabled for owner/repo"));
+    assert!(f.text(&[]).starts_with("owner/repo | Recording enabled"));
+    assert!(
+        f.text(&["list"])
+            .starts_with("owner/repo | Recording enabled")
+    );
+    assert!(f.text(&["status", "--json"]).contains("owner/repo"));
+    f.ok(&f.record_args("42"));
+    assert_eq!(f.snapshot("42")["pr"], "owner/repo#42");
+    assert!(f.text(&["show", "#42:1"]).contains("Use a local journal"));
+
+    f.ok(&["enable", "me/fork"]);
+    let ambiguous = f.run(&["guidance"]);
+    assert!(!ambiguous.status.success());
+    assert!(ambiguous.stdout.is_empty());
+    assert!(
+        String::from_utf8(ambiguous.stderr)
+            .unwrap()
+            .contains("me/fork, owner/repo")
+    );
+    f.ok(&["disable", "owner/repo"]);
+    assert!(f.text(&["guidance"]).contains("enabled for me/fork"));
+
+    f.ok(&f.record_args("me/fork"));
+    let other = f.text(&["list", "me/fork"]);
+    assert!(!other.contains("Details:"));
+    assert!(other.contains("provenance decisions show me/fork 'repo:1'"));
+    assert!(
+        f.text(&["show", "me/fork", "repo:1"])
+            .contains("Use a local journal")
+    );
 }
 
 #[test]
@@ -997,40 +1095,18 @@ fn cli_rejects_incomplete_reports_and_preserves_corrupt_history() {
 #[test]
 fn cli_repository_and_pr_numbers_can_use_the_current_repository() {
     let f = Fixture::new();
-    let bin = f.0.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let gh = bin.join("gh");
-    fs::write(&gh, "#!/bin/sh\nprintf 'Owner/Repo\\n'\n").unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
+    git(&f.0, &["init", "-q"]);
+    git(
+        &f.0,
+        &["remote", "add", "mirror", "git@github.com:Owner/Repo.git"],
     );
-    for args in [vec!["enable"], f.record_args("9"), vec!["disable"]] {
-        let out = f
-            .command(&args)
-            .env("PATH", &path)
-            .current_dir(&f.0)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    f.ok(&["enable"]);
+    f.ok(&f.record_args("9"));
+    f.ok(&["disable"]);
     let history = f.snapshot("owner/repo#9");
     assert_eq!(history["enabled"], false);
     assert_eq!(history["entries"].as_array().unwrap().len(), 1);
-    let out = f
-        .command(&["status", "--json"])
-        .env("PATH", &path)
-        .current_dir(&f.0)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let status: Value = serde_json::from_slice(&f.ok(&["status", "--json"]).stdout).unwrap();
     assert_eq!(status["repo"], "owner/repo");
     assert_eq!(status["enabled"], false);
     for repo in [

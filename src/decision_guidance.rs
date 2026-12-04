@@ -32,14 +32,23 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(path: &Path) -> Result<Self> {
+    // A symlink requires manual installation. A missing file can be created.
+    fn read(path: &Path) -> Result<Option<Self>> {
         let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some(Self::default()));
+            }
+            Err(error)
+                if error.raw_os_error() == Some(libc::ELOOP)
+                    && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
         };
         let metadata = file.metadata()?;
@@ -49,10 +58,10 @@ impl Snapshot {
         let mut text = String::new();
         file.read_to_string(&mut text)
             .with_context(|| format!("reading {}", path.display()))?;
-        Ok(Self {
+        Ok(Some(Self {
             text,
             mode: Some(metadata.permissions().mode() & 0o777),
-        })
+        }))
     }
 }
 
@@ -112,7 +121,7 @@ impl Update {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.write_all(self.text.as_bytes())?;
             file.sync_all()?;
-            if Snapshot::read(&self.path)? != self.original {
+            if Snapshot::read(&self.path)?.as_ref() != Some(&self.original) {
                 bail!("guidance file changed while installing");
             }
             fs::rename(&tmp, &self.path)?;
@@ -125,25 +134,52 @@ impl Update {
     }
 }
 
-pub fn install(home: &Path) -> Result<[PathBuf; 2]> {
+pub fn install(home: &Path) -> Result<()> {
     let codex = config_dir(home, "CODEX_HOME", ".codex")?;
     let claude =
         config_dir(home, "CLAUDE_CONFIG_DIR", ".claude")?.join("rules/provenance-decisions.md");
     let override_path = codex.join("AGENTS.override.md");
     let override_doc = Snapshot::read(&override_path)?;
-    let (codex_path, codex_doc) = if override_doc.text.trim().is_empty() {
+    let (codex_path, codex_doc) = if override_doc
+        .as_ref()
+        .is_some_and(|doc| doc.text.trim().is_empty())
+    {
         let path = codex.join("AGENTS.md");
         let doc = Snapshot::read(&path)?;
         (path, doc)
     } else {
         (override_path, override_doc)
     };
-    let codex = Update::prepare(codex_path, codex_doc, false)?;
-    let claude = Update::prepare(claude.clone(), Snapshot::read(&claude)?, true)?;
+    let claude_doc = Snapshot::read(&claude)?;
+    let guidance = [
+        ("Codex", codex_path, codex_doc, false),
+        ("Claude Code", claude, claude_doc, true),
+    ]
+    .into_iter()
+    .map(|(harness, path, doc, dedicated)| {
+        let update = doc
+            .map(|doc| Update::prepare(path.clone(), doc, dedicated))
+            .transpose()?;
+        Ok((harness, path, update))
+    })
+    .collect::<Result<Vec<_>>>()?;
 
-    codex.install().context("setting up Codex guidance")?;
-    claude
-        .install()
-        .context("Codex guidance is installed, but Claude Code guidance setup failed")?;
-    Ok([codex.path, claude.path])
+    for (harness, _, update) in &guidance {
+        if let Some(update) = update {
+            update
+                .install()
+                .with_context(|| format!("setting up {harness} guidance"))?;
+        }
+    }
+    for (harness, path, update) in guidance {
+        if update.is_some() {
+            println!("{harness} decision guidance: {}", path.display());
+        } else {
+            eprintln!(
+                "Warning: {harness} guidance path uses a symlink: {}. Add this snippet to the active instruction file manually:\n\n{BOOTSTRAP}",
+                path.display(),
+            );
+        }
+    }
+    Ok(())
 }
