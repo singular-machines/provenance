@@ -86,6 +86,17 @@ pub enum Command {
         #[arg(value_name = "REF_OR_ID")]
         reference: Option<String>,
     },
+    /// Permanently delete one decision by its original reference.
+    Delete {
+        /// Short reference (repo:ID or #PR:ID), repository, or original PR.
+        target: String,
+        /// Short reference when a repository is named, or the original numeric ID.
+        #[arg(value_name = "REF_OR_ID")]
+        reference: Option<String>,
+        /// Confirm permanent deletion.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Attach a repository-recorded decision to a PR, a commit, or both.
     Link {
         /// Repository where the decision was recorded (owner/name or GitHub URL).
@@ -211,7 +222,8 @@ struct ListedHistory<'a> {
     entries: Vec<ListedEntry<'a>>,
 }
 
-const CURRENT_VERSION: u32 = 4;
+const TITLED_VERSION: u32 = 4;
+const DELETION_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct Registry {
@@ -221,15 +233,18 @@ struct Registry {
     prs: BTreeMap<String, History>,
     #[serde(default)]
     repository_entries: BTreeMap<String, Vec<RepositoryEntry>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_deleted_ids: BTreeMap<String, usize>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            version: CURRENT_VERSION,
+            version: TITLED_VERSION,
             repos: BTreeMap::new(),
             prs: BTreeMap::new(),
             repository_entries: BTreeMap::new(),
+            last_deleted_ids: BTreeMap::new(),
         }
     }
 }
@@ -318,6 +333,40 @@ impl Registry {
             .find(|record| record.entry.id == id)?;
         Some(ListedEntry::from_repo(record, repo))
     }
+
+    fn delete_decision(&mut self, repo: &str, pr: Option<&str>, id: usize) -> Result<()> {
+        let target = pr.unwrap_or(repo);
+        let removed = if let Some(pr) = pr {
+            self.prs
+                .get_mut(pr)
+                .and_then(|history| {
+                    history
+                        .entries
+                        .extract_if(.., |entry| entry.id == id)
+                        .next()
+                })
+                .is_some()
+        } else {
+            self.repository_entries
+                .get_mut(repo)
+                .and_then(|entries| {
+                    entries
+                        .extract_if(.., |record| record.entry.id == id)
+                        .next()
+                })
+                .is_some()
+        };
+        if !removed {
+            bail!(
+                "decision {id} was not recorded under {target}; use its original target from the list"
+            );
+        }
+        let last_deleted = self.last_deleted_ids.entry(target.to_owned()).or_default();
+        *last_deleted = (*last_deleted).max(id);
+        // Older clients must reject journals with deletions to avoid reusing IDs.
+        self.version = DELETION_VERSION;
+        Ok(())
+    }
 }
 
 struct Store {
@@ -380,11 +429,11 @@ impl Store {
                 // Preserve all entries, but require new explicit repository consent.
                 registry.repos.clear();
             }
-            2 | 3 | CURRENT_VERSION => {}
+            2 | 3 | TITLED_VERSION | DELETION_VERSION => {}
             version => bail!("unsupported decision history version {version}"),
         }
-        // Older clients reject this version, so their writes cannot discard titles.
-        registry.version = CURRENT_VERSION;
+        // Older clients reject titled journals, so their writes cannot discard titles.
+        registry.version = registry.version.max(TITLED_VERSION);
         Ok(registry)
     }
 
@@ -482,12 +531,16 @@ fn show_ref(reference: &str) -> Result<(Option<u64>, usize)> {
     Ok((pr, id))
 }
 
-fn show_target(target: &str, reference: Option<&str>) -> Result<(String, Option<String>, usize)> {
+fn resolve_reference(
+    target: &str,
+    reference: Option<&str>,
+    command: &str,
+) -> Result<(String, Option<String>, usize)> {
     let Some(reference) = reference else {
         let (pr, id) = show_ref(target)?;
-        let repo = git_repository()?.context(
-            "could not infer a GitHub repository here; use `provenance decisions show owner/repo '<ref>'`",
-        )?;
+        let repo = git_repository()?.with_context(|| format!(
+            "could not infer a GitHub repository here; use `provenance decisions {command} owner/repo '<ref>'`",
+        ))?;
         let pr = pr.map(|number| format!("{repo}#{number}"));
         return Ok((repo, pr, id));
     };
@@ -1054,7 +1107,7 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
         return guidance(&store);
     }
     if let Command::Show { target, reference } = &action {
-        let (repo, pr, id) = show_target(target, reference.as_deref())?;
+        let (repo, pr, id) = resolve_reference(target, reference.as_deref(), "show")?;
         let registry = store.read()?;
         let target = pr.as_deref().unwrap_or(&repo);
         let decision = registry.decision(&repo, pr.as_deref(), id)
@@ -1064,6 +1117,24 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
             &decision,
             target,
         ));
+    }
+    if let Command::Delete {
+        target,
+        reference,
+        yes,
+    } = &action
+    {
+        if !yes {
+            bail!("deletion is permanent; pass --yes to confirm");
+        }
+        let (repo, pr, id) = resolve_reference(target, reference.as_deref(), "delete")?;
+        let _lock = store.lock()?;
+        let mut registry = store.read()?;
+        registry.delete_decision(&repo, pr.as_deref(), id)?;
+        store.write(&registry)?;
+        let target = pr.as_deref().unwrap_or(&repo);
+        println!("{target}: deleted decision {id}");
+        return Ok(());
     }
     let (repo, pr) = match &action {
         Command::Enable { repo } | Command::Disable { repo } | Command::Status { repo, .. } => {
@@ -1076,7 +1147,7 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
         }
         | Command::Record { target, .. } => decision_target(target)?,
         Command::Link { repo, .. } => (repository(Some(repo))?, None),
-        Command::Guidance | Command::Show { .. } => unreachable!(),
+        Command::Guidance | Command::Show { .. } | Command::Delete { .. } => unreachable!(),
     };
     match action {
         Command::Status { json, .. } => {
@@ -1181,14 +1252,23 @@ pub fn run(home: &Path, action: Option<Command>, independent: bool) -> Result<()
                         source,
                         timing,
                     };
+                    let target = pr.as_deref().unwrap_or(&repo);
+                    let last_deleted = registry.last_deleted_ids.get(target).copied().unwrap_or(0);
+                    let next_id = |last_id: Option<usize>| {
+                        last_id
+                            .unwrap_or(0)
+                            .max(last_deleted)
+                            .checked_add(1)
+                            .context("decision IDs exhausted for this target")
+                    };
                     let (target, id) = if let Some(pr) = pr {
                         let entries = &mut registry.prs.entry(pr.clone()).or_default().entries;
-                        let id = entries.len() + 1;
+                        let id = next_id(entries.last().map(|entry| entry.id))?;
                         entries.push(entry(id));
                         (pr, id)
                     } else {
                         let entries = registry.repository_entries.entry(repo.clone()).or_default();
-                        let id = entries.len() + 1;
+                        let id = next_id(entries.last().map(|record| record.entry.id))?;
                         entries.push(RepositoryEntry {
                             entry: entry(id),
                             pr: None,

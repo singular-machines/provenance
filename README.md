@@ -81,6 +81,7 @@ provenance install      # optional: exact stamps and live status
 | `provenance decisions guidance` | Read agent recording instructions for the current opted-in repository |
 | `provenance decisions list [REPO_OR_PR] [--independent] [--json]` | Read the full history across a repository or for one PR |
 | `provenance decisions show [REPO] <REF>` | Read the full rationale, actor and evidence for an entry |
+| `provenance decisions delete [REPO] <REF> --yes` | Permanently delete one local journal entry |
 | `provenance decisions link <REPO> <ID> --pr <PR>` | Attach a repository decision to a PR or use `--commit <SHA>` to attach a commit |
 
 ### Decision history (opt in once per repository)
@@ -140,7 +141,9 @@ Listing a repository shows all its decisions, including those recorded directly 
 
 Version 2 and 3 journals keep their existing repository opt-ins and entries. Version 1 journals keep their PR entries and require explicit repository opt-in. Reads leave the journal untouched. The next successful write upgrades it to version 4, which requires a CLI with decision title support. Existing entries stay untitled.
 
-The journal is stored as private JSON in `~/.local/state/provenance/decisions/history.json`, or `$PROVENANCE_STATE_DIR/decisions/history.json` when that override is set. Writes use a lock and atomic replacement so concurrent agents cannot lose records. Reading an untouched journal creates no state. Through the CLI, reports are append-only and links can be added later. The owner can also edit the local file directly. To remove all decision data and opt-ins, stop concurrent writers and delete the `decisions` directory in the active state root. Hooks and `uninstall` do not remove this journal. Avoid recording secrets or private transcript excerpts in the evidence.
+Use `provenance decisions delete repo:5 --yes` from the repository checkout, or `provenance decisions delete owner/repo '#123:3' --yes` from anywhere. Delete accepts the same references as show and works while recording is disabled. Deletion also removes any links stored on that entry. Decision IDs are never reused within their original recording target.
+
+The journal is stored as private JSON in `~/.local/state/provenance/decisions/history.json`, or `$PROVENANCE_STATE_DIR/decisions/history.json` when that override is set. Writes use a lock and atomic replacement so concurrent agents cannot lose records. Reading an untouched journal creates no state. The first deletion upgrades the journal to format version 5, which requires a client that supports decision deletion. The owner can also edit the local file directly. To remove all decision data and opt-ins, stop concurrent writers and delete the `decisions` directory in the active state root. Hooks and `uninstall` do not remove this journal. Avoid recording secrets or private transcript excerpts in the evidence.
 
 ### Named sessions
 

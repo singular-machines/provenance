@@ -645,6 +645,50 @@ fn cli_lists_repository_and_pr_decisions_from_a_shipped_journal() {
 }
 
 #[test]
+fn cli_deletes_only_the_original_decision_and_never_reuses_its_id() {
+    let f = Fixture::new();
+    let repo = "owner/repo";
+    let pr = "owner/repo#7";
+    f.ok(&["enable", repo]);
+    f.ok(&f.record_args(repo));
+    f.ok(&f.record_args(repo));
+    f.ok(&f.record_args(pr));
+    f.ok(&["link", repo, "2", "--pr", "7"]);
+    f.ok(&["disable", repo]);
+
+    let path = f.0.join("state/decisions/history.json");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&before).unwrap()["version"],
+        4
+    );
+    assert!(!f.run(&["delete", repo, "repo:2"]).status.success());
+    assert!(!f.run(&["delete", repo, "#7:2", "--yes"]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let pr_entry = f.snapshot(pr)["entries"][0].clone();
+    f.ok(&["delete", repo, "repo:2", "--yes"]);
+    let pr_history = f.snapshot(pr);
+    assert_eq!(pr_history["entries"], serde_json::json!([pr_entry]));
+    assert_eq!(pr_history["enabled"], false);
+    let after = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after).unwrap()["version"],
+        5
+    );
+    assert!(!f.run(&["delete", repo, "repo:2", "--yes"]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), after);
+    assert!(!f.run(&["show", repo, "repo:2"]).status.success());
+    f.ok(&["delete", pr, "1", "--yes"]);
+    assert_eq!(f.snapshot(pr)["entries"], serde_json::json!([]));
+
+    f.ok(&["enable", repo]);
+    assert!(f.text(&f.record_args(repo)).contains("recorded decision 3"));
+    assert!(f.text(&f.record_args(pr)).contains("recorded decision 2"));
+    assert!(f.run(&["show", repo, "repo:1"]).status.success());
+}
+
+#[test]
 fn cli_links_one_repository_decision_without_duplicating_or_rewriting_it() {
     let f = Fixture::new();
     let repo = "owner/repo";
