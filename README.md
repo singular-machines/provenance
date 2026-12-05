@@ -345,6 +345,27 @@ A title is one line of at most 120 characters, written so you can read it away f
 
 Registering needs an identified local Claude Code or Codex session (run `provenance install`), the same as `register`, so each item says which session asked. Items live in `needs.json` in the state directory, on this machine only. Closed items are dropped after 14 days. Agent-written text is escaped before it is printed.
 
+### Set up needs-you
+
+Agents can register items only from a session that provenance can identify, so this needs `install`. Do it once per machine.
+
+1. **Get a build with `needs`.** `provenance needs --help` should work. If it says `unrecognized subcommand`, update: `cargo install --git https://github.com/singular-machines/provenance --force`.
+2. **Run `provenance install`.** It registers the `provenance mcp` server in Claude Code and Codex (when their `claude` and `codex` commands are on your PATH) and adds the session hooks that tell provenance which session is which. If it says an MCP server named `provenance` already runs something else, it left that alone and sessions won't get the tools.
+3. **Approve the hooks in Codex.** Codex asks you to review new hooks before it runs them.
+4. **Restart your agent sessions.** A session loads its tools when it starts, so one that was already running won't have `needs_you` until you start a new one. `claude mcp list` and `codex mcp list` show whether `provenance` is registered.
+5. **Check it works.** In a new Claude Code or Codex session, ask: "Use the needs_you tool to register a test decision titled `setup check`, with two options." Then, in your own terminal, run `provenance needs`. The item appears with the session's app and folder. `provenance needs go <id>` opens that session and `provenance needs done <id>` closes the item.
+
+Agents already know when to register, because the MCP server's instructions say so. To make an agent do it more or less often, say so in its own instructions (`CLAUDE.md`, `AGENTS.md`), for example: "When you are blocked on a decision or on something only I can do, register it with needs_you instead of waiting in this window."
+
+`install` adds the `needs_you` tools to Claude Code and Codex only. Any other session can register from its shell with `provenance needs add`, if provenance identifies it from its hook records: Pi's extension writes them. OpenCode has no session hook, so provenance can't identify an OpenCode session and it can't register. Items are kept on this machine, in the state directory (`PROVENANCE_STATE_DIR` moves it).
+
+| You see | Why | What to do |
+|---|---|---|
+| `registering something that needs the user requires an identified local Claude Code or Codex session` | The session's hooks aren't installed or approved, or the session started before `install`. | Run `provenance install`, approve the hooks, start a new session. |
+| The agent has no `needs_you` tool | The session started before `install`, or the MCP server isn't registered (see step 2). | Restart the session; check `claude mcp list` or `codex mcp list`. |
+| `MCP cannot select a session in this shared process` | Several Codex sessions share one process, so the tool can't tell which asked. | The agent runs `provenance needs add decision "title"` from its shell instead. |
+| `needs done` says provenance can't identify the session, can't tell whether it runs inside an agent, or needs a terminal | You can close any item only from your own terminal. A command run inside an agent, or where provenance can't check, is refused so an agent can't close another session's item as you. | Run `provenance needs done <id>` in a normal terminal. |
+
 ## How it works
 
 `provenance prs` lists your open PRs through `gh` (or merged or closed ones with `--state`) and links each one to sessions in three ways, strongest first. The table marks `repo` and `path` matches with `~`; `--json` gives the `kind` of every match.
