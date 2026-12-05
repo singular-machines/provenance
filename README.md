@@ -357,7 +357,7 @@ Agents can register items only from a session that provenance can identify, so t
 
 Agents already know when to register, because the MCP server's instructions say so. To make an agent do it more or less often, say so in its own instructions (`CLAUDE.md`, `AGENTS.md`), for example: "When you are blocked on a decision or on something only I can do, register it with needs_you instead of waiting in this window."
 
-Only Claude Code and Codex sessions can register. OpenCode and Pi sessions can't, because provenance can't identify them for this. Items are kept on this machine, in the state directory (`PROVENANCE_STATE_DIR` moves it).
+`install` adds the `needs_you` tools to Claude Code and Codex only. Any other session can register from its shell with `provenance needs add`, if provenance identifies it from its hook records: Pi's extension writes them. OpenCode has no session hook, so provenance can't identify an OpenCode session and it can't register. Items are kept on this machine, in the state directory (`PROVENANCE_STATE_DIR` moves it).
 
 | You see | Why | What to do |
 |---|---|---|
