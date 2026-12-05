@@ -260,7 +260,7 @@ fn register_mcp(home: &Path, bin: &Path, dry_run: bool) -> Result<Vec<String>> {
             run_cli(cli, &args)?;
         }
         done.push(format!(
-            "{label}: provenance MCP server registered (send and reply tools)"
+            "{label}: provenance MCP server registered (send, reply and needs_you tools)"
         ));
     }
     Ok(done)

@@ -68,6 +68,10 @@ provenance install      # optional: exact stamps and live status
 | `provenance reply <message-id> "text"` | Answer from the exact receiving session; also works from shared Codex CLI sessions |
 | `provenance send <PR> "message" --resume` | Resume headless a session whose process is gone, or an unknown one whose last recorded state is not running, waiting or stopped |
 | `provenance send <PR> "message" --resume --force` | Override an unknown process recorded as running, waiting or stopped, only when you know it is closed |
+| `provenance needs` | One list of what only you can settle, across every harness and app (`--json`; `--all` adds items closed in the last 14 days) |
+| `provenance needs go <id>` | Open the session that asked (`--print` shows what it would run) |
+| `provenance needs done <id>` | Mark an item settled (`--note` says how) |
+| `provenance needs add decision\|action "title"` | (For agents.) Register a blocker from this session; `--detail`, and `--option` once per choice for a decision |
 | `provenance install` / `uninstall` | Add or remove the commit-stamp and session hooks and the MCP server |
 | `provenance machine [alias]` | Show or set this machine's name in stamps |
 | `provenance peer add <ssh-destination>` | Pair with another machine so its sessions can be messaged (`peer list`, `peer remove`, `peer pull`) |
@@ -155,7 +159,7 @@ provenance unregister "PR Reviewer"
 
 Names share one namespace for the current OS user on this machine, across repositories. The private, versioned `~/.local/state/provenance/names.json` registry uses locked atomic writes. It stores display name, harness, exact session ID, registration time and a diagnostic folder hint; it stores no PID or socket. Delivery looks up that exact harness/session in hook records, never the folder hint or another session. Inspecting names reports the identity, folder hint and current delivery availability. Registration can succeed while unavailable and reports that status.
 
-Set `PROVENANCE_STATE_DIR` to an absolute path to put session records, mailboxes and their locks, names, peers, and the pull log there instead of `~/.local/state/provenance`; an unset or empty value keeps the default. Start Claude Code, Codex, or another harness with this variable set so its installed hooks and MCP server inherit it. The variable does not move caches from `~/.cache/provenance` or the macOS launchd plist from `~/Library/LaunchAgents`. While it is set, `peer add` and `peer remove` leave the HOME-based launchd agent and plist untouched; run `provenance peer pull` manually to collect replies.
+Set `PROVENANCE_STATE_DIR` to an absolute path to put session records, mailboxes and their locks, names, needs, peers, and the pull log there instead of `~/.local/state/provenance`; an unset or empty value keeps the default. Start Claude Code, Codex, or another harness with this variable set so its installed hooks and MCP server inherit it. The variable does not move caches from `~/.cache/provenance` or the macOS launchd plist from `~/Library/LaunchAgents`. While it is set, `peer add` and `peer remove` leave the HOME-based launchd agent and plist untouched; run `provenance peer pull` manually to collect replies.
 
 A binding has no expiry. It survives resume or compaction **when the harness keeps the same ID**. A fork, `/clear`, new ID or replacement session never inherits it. An ended session stays registered but unavailable; explicit `--resume` may reopen that exact session when its hook/transcript information is available. Missing target information is reported and the binding remains inspectable/removable. A named send snapshots the concrete recipient once, does not query GitHub and never falls back to another session. Busy-target handling is unchanged; delivery acceptance does not mean completed work. Replies and `--wait` stay tied to the original message/session even after the name is reassigned.
 
@@ -310,6 +314,34 @@ Each row names the session's harness and model, read from its log (Claude Code's
 
 `--html` writes one self-contained page, with no server and nothing loaded from the network: a row per PR on a time axis that ends at now, with nights shaded in the multi-day view. A hollow circle marks when the PR was opened and a bar runs to its last activity, shown as a dot. Dots then run on to now while nothing happens; only a PR whose agent is running now has a bar all the way to now. A ✓ or ✗ disc marks a merge or close. A left arrow means the PR was opened before the chart starts. A column after the now line gives the time since each PR's last activity, in amber after 3 hours. Above the chart, one strip sized by count shows every PR in view as merged, closed, needing you, older asks, moving, stalled, idle or gone quiet, one part per section, with a key underneath. When the PRs span more than one repository, each PR reference starts with a coloured square that's the same for that repository in every run. Switch between today and the whole window, and between one row per PR and one group per session. Needs you, Done and Gone quiet match the terminal. Open PRs split into Moving (agent running, or activity in the last hour), Stalled (no activity for an hour or more) and Idle (no activity for a day or more). Long sections are cut short behind a "Show N more" button. Click a row to open a panel under it with its details, the PR link, and copy buttons for `provenance go` and `gh pr close`. In By PR view, fresh asks appear as inbox cards above the chart, three at a time, with the agent identity, waiting time and last message (expandable after four lines). Open PR and copy `provenance go` actions are visible; copying `gh pr close` is under More. By session keeps asks as rows; opening a row panel for a PR that needs you shows the session's last message (Claude Code and Codex). Asks older than `--stale-days` don't count towards "need you": they fold into one line in Needs you, and show under a note when you open it. With only older asks, the summary says nothing new needs you. PRs gone quiet are hidden until you show them. The page is a snapshot, so run `provenance recap` again for live status. Opened an hour or more after it was made, it says how old it is and drops "Today" from the title once the day has passed.
 
+## What needs you
+
+With several agents running in Claude desktop, Codex desktop, T3 Code and terminals, the question is which of them is waiting on you, and for what. `provenance needs` answers it in one list, oldest first, whichever app each agent runs in:
+
+```
+NEEDS YOU · 2 (1 decision, 1 action)
+
+n-3f2a8c91  DECISION · 12m ago · Codex · Codex Desktop · shop
+  Pick a migration strategy
+  Both work; the rename breaks existing configs.
+    (a) rename outright
+    (b) add an alias
+  provenance needs go n-3f2a8c91 · provenance needs done n-3f2a8c91
+
+n-91c0d4e2  ACTION · 1h ago · Claude · T3 Code · api
+  Grant the deploy token read access to the staging bucket
+  provenance needs go n-91c0d4e2 · provenance needs done n-91c0d4e2
+```
+
+Agents put items on it themselves, with the `needs_you` tool of `provenance mcp` (or `provenance needs add` from a shell). There are two kinds:
+
+- **decision**: the agent needs an answer, a clarification or a choice. It can list `options`, shown as (a), (b), and so on.
+- **action**: only you can do it, because the agent lacks the access or permission.
+
+A title is one line of at most 120 characters, written so you can read it away from the session. The MCP instructions tell agents to register real blockers only, not the end of a turn, and to call `needs_you_done` when it is settled. `go` opens the session that asked, the same way `provenance go` does. `done` closes an item; so can the agent, but only its own. Registering the same open item again changes nothing.
+
+Registering needs an identified local Claude Code or Codex session (run `provenance install`), the same as `register`, so each item says which session asked. Items live in `needs.json` in the state directory, on this machine only. Closed items are dropped after 14 days. Agent-written text is escaped before it is printed.
+
 ## How it works
 
 `provenance prs` lists your open PRs through `gh` (or merged or closed ones with `--state`) and links each one to sessions in three ways, strongest first. The table marks `repo` and `path` matches with `~`; `--json` gives the `kind` of every match.
@@ -345,7 +377,7 @@ Branch matches come from the harnesses' own session logs, so they work with noth
 <summary><b>What <code>install</code> changes</b></summary>
 
 1. **A git hook that stamps agent commits.** It adds `hook.provenance` to your global git config: a config-defined `prepare-commit-msg` hook, which git runs alongside each repository's own hooks (including repositories with their own `core.hooksPath`), so nothing is displaced. When a commit is made inside a Claude Code, Codex, OpenCode or Pi session (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID` or `PI_SESSION_ID` is set), it adds `Agent-Session` and `Agent-Machine` trailers. Commits you make yourself are left alone. When one harness runs inside another's shell and both variables are set, the stamp names the harness whose process is nearest up the process tree, not the outer one. Needs a git that supports hooks defined in config (`hook.<name>.command`, as in git 2.56); `install` checks and refuses otherwise.
-2. **The `provenance mcp` server in Claude Code and Codex**, registered with `claude mcp add --scope user` and `codex mcp add`, so each session gets the `send` and `reply` tools. `uninstall` removes it with `claude mcp remove` and `codex mcp remove`.
+2. **The `provenance mcp` server in Claude Code and Codex**, registered with `claude mcp add --scope user` and `codex mcp add`, so each session gets the `send`, `reply`, `needs_you` and `needs_you_done` tools (and `register`). `uninstall` removes it with `claude mcp remove` and `codex mcp remove`.
 3. **Session hooks for Claude Code and Codex** (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`, `SessionEnd`) in `~/.claude/settings.json` and `~/.codex/hooks.json`, appended after your existing hooks; a backup is written first and the file keeps its permissions. `uninstall` removes only provenance's own commands. In Codex, which keys hook approvals by position, a removed group that has later groups after it keeps a no-op `true` command so those later hooks keep their approvals. Each event updates `~/.local/state/provenance/live/<harness>-<id>.json`: the harness process ID and its start time, the last event, and every folder and branch the session has been on. That gives the status marks described in [Reading the table](#reading-the-table).
 
 </details>
@@ -373,7 +405,7 @@ PRs are then matched by branch only (marked `~`), with the [Known gaps](#known-g
 
 ### Update notice
 
-Once a day, `prs`, `go`, `names`, `install`, `uninstall` and `machine` start a background `git ls-remote --tags` against this repository. When a newer release is out, the next of those commands prints one line on stderr with the command to update (`cargo install --git https://github.com/singular-machines/provenance --force`). The answer is cached in `~/.cache/provenance/`, so no command waits on the network. Nothing is checked or printed when stderr isn't a terminal, when `CI` is set, or in hooks, the MCP server, `send` and `reply`. Set `PROVENANCE_NO_UPDATE_CHECK=1` to turn it off.
+Once a day, `prs`, `go`, `names`, `needs`, `install`, `uninstall` and `machine` start a background `git ls-remote --tags` against this repository. When a newer release is out, the next of those commands prints one line on stderr with the command to update (`cargo install --git https://github.com/singular-machines/provenance --force`). The answer is cached in `~/.cache/provenance/`, so no command waits on the network. Nothing is checked or printed when stderr isn't a terminal, when `CI` is set, or in hooks, the MCP server, `send` and `reply`. Set `PROVENANCE_NO_UPDATE_CHECK=1` to turn it off.
 
 Releases are cut by bumping `version` in `Cargo.toml`: when that lands on `main`, the Release workflow tags it and publishes a GitHub release.
 
@@ -409,6 +441,7 @@ Caches live in `~/.cache/provenance/`, and deleting that folder is always safe.
 - [x] Commit stamps (including Claude Code on the web's) and live session status
 - [x] `provenance go`: switch to or reopen the session behind a PR
 - [x] `provenance send` and an MCP server with `send` and `reply` tools (Claude Code and Codex)
+- [x] `provenance needs`: one list of the decisions and actions agents need from you
 - [ ] `send` to OpenCode and Pi sessions
 - [x] `send` to sessions on paired machines, over SSH
 - [x] Replies back across machines
