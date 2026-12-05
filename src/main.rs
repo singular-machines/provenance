@@ -1308,22 +1308,26 @@ fn add_ack(item: &needs::Item, created: bool) -> String {
 /// close another session's item as the user. `agent_only` is the MCP tool.
 fn close_authority(
     me: Option<send::Sender>,
-    in_harness: bool,
+    ancestry: live::Ancestry,
     interactive: bool,
     agent_only: bool,
 ) -> Result<Option<send::Sender>> {
-    match me {
-        Some(me) => Ok(Some(me)),
-        None if agent_only => anyhow::bail!(
+    use live::Ancestry;
+    match (me, ancestry) {
+        (Some(me), _) => Ok(Some(me)),
+        (None, _) if agent_only => anyhow::bail!(
             "closing an item through the tool requires an identified local session; the user closes items with `provenance needs done ID`"
         ),
-        None if in_harness => anyhow::bail!(
+        (None, Ancestry::Harness) => anyhow::bail!(
             "this runs inside an agent session that provenance can't identify (hooks missing, failed or ended), so it can't close items as you; run `provenance install` and approve the hooks, or close it from your own terminal"
         ),
-        None if !interactive => anyhow::bail!(
+        (None, Ancestry::Unknown) => anyhow::bail!(
+            "provenance can't tell whether this runs inside an agent session (process inspection failed or the process tree is too deep), so it can't close items as you; close it from your own terminal, or run `provenance install` and approve the hooks to close it from its session"
+        ),
+        (None, Ancestry::NoHarness) if !interactive => anyhow::bail!(
             "closing an item as the user needs a terminal; run `provenance needs done ID` from your own shell"
         ),
-        None => Ok(None),
+        (None, Ancestry::NoHarness) => Ok(None),
     }
 }
 
@@ -1348,7 +1352,7 @@ fn close_need(
     use std::io::IsTerminal;
     let me = close_authority(
         checked_sender(&records)?,
-        live::nearest_harness().is_some(),
+        live::ancestry(),
         std::io::stdin().is_terminal(),
         agent_only,
     )?;
@@ -7056,30 +7060,40 @@ mod needs_cli_tests {
 
     #[test]
     fn an_identified_session_keeps_its_own_identity() {
-        for (in_harness, interactive) in [(true, true), (true, false), (false, true)] {
-            assert_eq!(
-                close_authority(Some(sender()), in_harness, interactive, false).unwrap(),
-                Some(sender())
-            );
+        use live::Ancestry::{Harness as InHarness, NoHarness, Unknown};
+        for ancestry in [InHarness, NoHarness, Unknown] {
+            for interactive in [true, false] {
+                assert_eq!(
+                    close_authority(Some(sender()), ancestry, interactive, false).unwrap(),
+                    Some(sender())
+                );
+            }
         }
     }
 
     #[test]
     fn the_user_is_never_inferred_from_a_failure_to_identify() {
-        // Outside any harness, at a terminal: the user.
-        assert_eq!(close_authority(None, false, true, false).unwrap(), None);
+        use live::Ancestry::{Harness as InHarness, NoHarness, Unknown};
+        // Positively outside any harness, at a terminal: the user.
+        assert_eq!(close_authority(None, NoHarness, true, false).unwrap(), None);
         // Inside a harness whose session is unknown (hooks missing or ended).
-        let e = close_authority(None, true, true, false).unwrap_err();
-        assert!(e.to_string().contains("can't identify"), "{e}");
-        let e = close_authority(None, true, false, false).unwrap_err();
-        assert!(e.to_string().contains("can't identify"), "{e}");
-        // No harness found, but no terminal either: an undetected agent.
-        let e = close_authority(None, false, false, false).unwrap_err();
+        for interactive in [true, false] {
+            let e = close_authority(None, InHarness, interactive, false).unwrap_err();
+            assert!(e.to_string().contains("can't identify"), "{e}");
+            // Detection that failed or ran out of depth is not "no harness",
+            // even at a pseudo-terminal.
+            let e = close_authority(None, Unknown, interactive, false).unwrap_err();
+            assert!(e.to_string().contains("can't tell whether"), "{e}");
+        }
+        // No harness, but no terminal either.
+        let e = close_authority(None, NoHarness, false, false).unwrap_err();
         assert!(e.to_string().contains("needs a terminal"), "{e}");
         // The MCP tool is for agents and never takes user authority.
-        for (in_harness, interactive) in [(false, true), (true, true), (false, false)] {
-            let e = close_authority(None, in_harness, interactive, true).unwrap_err();
-            assert!(e.to_string().contains("identified local session"), "{e}");
+        for ancestry in [NoHarness, InHarness, Unknown] {
+            for interactive in [true, false] {
+                let e = close_authority(None, ancestry, interactive, true).unwrap_err();
+                assert!(e.to_string().contains("identified local session"), "{e}");
+            }
         }
     }
 
