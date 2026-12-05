@@ -3561,11 +3561,22 @@ mod send_cli_tests {
         let start_time = |pid: u32| {
             if cfg!(target_os = "macos") {
                 std::process::Command::new("/bin/ps")
+                    // Pin the time locale as production does (live.rs
+                    // start_time_ps), so weekday and month names are English.
+                    .env_remove("LC_ALL")
+                    .env("LC_TIME", "C")
                     .args(["-p", &pid.to_string(), "-o", "lstart="])
                     .output()
                     .ok()
                     .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                    // ps pads single-digit days ("Sat Dec  5"); production
+                    // collapses that whitespace, so the fixture must too.
+                    .map(|output| {
+                        String::from_utf8_lossy(&output.stdout)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
             } else {
                 Some("Fri Oct 30 18:46:07 2026".into())
             }
