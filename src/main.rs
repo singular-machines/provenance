@@ -3240,7 +3240,14 @@ mod send_cli_tests {
                     .output()
                     .ok()
                     .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                    // ps pads single-digit days ("Sat Dec  5"); production
+                    // collapses that whitespace, so the fixture must too.
+                    .map(|output| {
+                        String::from_utf8_lossy(&output.stdout)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
             } else {
                 Some("Fri Oct 30 18:46:07 2026".into())
             }
