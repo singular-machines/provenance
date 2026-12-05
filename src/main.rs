@@ -3236,6 +3236,10 @@ mod send_cli_tests {
         let start_time = |pid: u32| {
             if cfg!(target_os = "macos") {
                 std::process::Command::new("/bin/ps")
+                    // Pin the time locale as production does (live.rs
+                    // start_time_ps), so weekday and month names are English.
+                    .env_remove("LC_ALL")
+                    .env("LC_TIME", "C")
                     .args(["-p", &pid.to_string(), "-o", "lstart="])
                     .output()
                     .ok()
