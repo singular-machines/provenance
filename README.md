@@ -338,7 +338,7 @@ Agents put items on it themselves, with the `needs_you` tool of `provenance mcp`
 - **decision**: the agent needs an answer, a clarification or a choice. It can list `options`, shown as (a), (b), and so on.
 - **action**: only you can do it, because the agent lacks the access or permission.
 
-A title is one line of at most 120 characters, written so you can read it away from the session. The MCP instructions tell agents to register real blockers only, not the end of a turn, and to call `needs_you_done` when it is settled. `go` opens the session that asked, the same way `provenance go` does. `done` closes an item; so can the agent, but only its own. Registering the same open item again changes nothing.
+A title is one line of at most 120 characters, written so you can read it away from the session. The MCP instructions tell agents to register real blockers only, not the end of a turn, and to call `needs_you_done` when it is settled. `go` opens the session that asked, the same way `provenance go` does. `done` closes an item; so can the agent, but only its own. You close any item from your own terminal; a command run inside an agent session whose hooks don't identify it, or without a terminal, is refused rather than treated as you. Registering the same open item again changes nothing.
 
 Registering needs an identified local Claude Code or Codex session (run `provenance install`), the same as `register`, so each item says which session asked. Items live in `needs.json` in the state directory, on this machine only. Closed items are dropped after 14 days. Agent-written text is escaped before it is printed.
 

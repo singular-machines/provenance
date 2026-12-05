@@ -1229,6 +1229,17 @@ fn needs_cmd(
     json: bool,
     action: Option<NeedsCmd>,
 ) -> Result<()> {
+    // Errors can carry agent-written text (a title) or the typed ID.
+    needs_run(home, all, json, action)
+        .map_err(|e| anyhow::anyhow!("{}", terminal_text(&format!("{e:#}"))))
+}
+
+fn needs_run(
+    home: &std::path::Path,
+    all: bool,
+    json: bool,
+    action: Option<NeedsCmd>,
+) -> Result<()> {
     match action {
         None => list_needs(home, all, json),
         Some(NeedsCmd::Add {
@@ -1270,7 +1281,12 @@ fn add_need(home: &std::path::Path, new: needs::NewItem) -> Result<String> {
         .context("caller hook record missing")?;
     let (item, created) =
         needs::Store::new(home).add(new, &me, &record.app, &record.cwd, Utc::now())?;
-    Ok(format!(
+    Ok(add_ack(&item, created))
+}
+
+/// What `add` prints. The title is agent-written, so it is escaped.
+fn add_ack(item: &needs::Item, created: bool) -> String {
+    terminal_text(&format!(
         "{} {} {}: {}\nThe user sees it with `provenance needs`. Carry on with anything else you can do, or stop and wait. Close it with `provenance needs done {}` (or the needs_you_done tool) once it is settled.",
         if created {
             "Registered"
@@ -1284,9 +1300,44 @@ fn add_need(home: &std::path::Path, new: needs::NewItem) -> Result<String> {
     ))
 }
 
-/// Close an item. A session closes only its own. Outside any recorded
-/// session the caller is the user, who can close any; `agent_only` (the MCP
-/// tool) never takes that path.
+/// Who is closing an item: `Some` for an identified session, which can close
+/// only its own, or `None` for the user, who can close any. The user is
+/// never inferred from a failure to identify the caller: a command that
+/// runs inside a harness process, or without a terminal, is refused when its
+/// session is unknown (hooks missing, failed or ended), so an agent can't
+/// close another session's item as the user. `agent_only` is the MCP tool.
+fn close_authority(
+    me: Option<send::Sender>,
+    in_harness: bool,
+    interactive: bool,
+    agent_only: bool,
+) -> Result<Option<send::Sender>> {
+    match me {
+        Some(me) => Ok(Some(me)),
+        None if agent_only => anyhow::bail!(
+            "closing an item through the tool requires an identified local session; the user closes items with `provenance needs done ID`"
+        ),
+        None if in_harness => anyhow::bail!(
+            "this runs inside an agent session that provenance can't identify (hooks missing, failed or ended), so it can't close items as you; run `provenance install` and approve the hooks, or close it from your own terminal"
+        ),
+        None if !interactive => anyhow::bail!(
+            "closing an item as the user needs a terminal; run `provenance needs done ID` from your own shell"
+        ),
+        None => Ok(None),
+    }
+}
+
+/// What `done` prints. The title is agent-written, so it is escaped.
+fn done_ack(item: &needs::Item, was_open: bool) -> String {
+    terminal_text(&format!(
+        "{} {}: {}",
+        item.id,
+        if was_open { "done" } else { "was already done" },
+        item.title
+    ))
+}
+
+/// Close an item for the calling session, or for the user outside any session.
 fn close_need(
     home: &std::path::Path,
     id: &str,
@@ -1294,19 +1345,15 @@ fn close_need(
     agent_only: bool,
 ) -> Result<String> {
     let records = live::load_records(home);
-    let me = checked_sender(&records)?;
-    if agent_only && me.is_none() {
-        anyhow::bail!(
-            "closing an item through the tool requires an identified local session; the user closes items with `provenance needs done ID`"
-        );
-    }
+    use std::io::IsTerminal;
+    let me = close_authority(
+        checked_sender(&records)?,
+        live::nearest_harness().is_some(),
+        std::io::stdin().is_terminal(),
+        agent_only,
+    )?;
     let (item, was_open) = needs::Store::new(home).close(id, me.as_ref(), note, Utc::now())?;
-    Ok(format!(
-        "{} {}: {}",
-        item.id,
-        if was_open { "done" } else { "was already done" },
-        item.title
-    ))
+    Ok(done_ack(&item, was_open))
 }
 
 fn need_rows(home: &std::path::Path, all: bool) -> Result<Vec<needs::Row>> {
@@ -1395,15 +1442,18 @@ fn go_need(home: &std::path::Path, id: &str, print: bool) -> Result<()> {
         return Ok(());
     }
     eprintln!(
-        "{} → {} session {} ({})",
-        item.id,
-        render::harness_name(item.harness),
-        item.session_id,
-        if m.sighting.app.is_empty() {
-            "unknown app"
-        } else {
-            &m.sighting.app
-        },
+        "{}",
+        terminal_text(&format!(
+            "{} → {} session {} ({})",
+            item.id,
+            render::harness_name(item.harness),
+            item.session_id,
+            if m.sighting.app.is_empty() {
+                "unknown app"
+            } else {
+                &m.sighting.app
+            },
+        ))
     );
     go::run(action)
 }
@@ -6961,5 +7011,78 @@ mod recap_cli_tests {
             Some(Some(PathBuf::from("out/t.html")))
         );
         assert!(Cli::try_parse_from(["provenance", "recap", "--html", "--json"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod needs_cli_tests {
+    use super::*;
+
+    fn sender() -> send::Sender {
+        send::Sender {
+            harness: Harness::ClaudeCode,
+            session_id: "s1".into(),
+        }
+    }
+
+    fn item(title: &str) -> needs::Item {
+        needs::Item {
+            id: "n-0000abcd".into(),
+            kind: needs::Kind::Decision,
+            title: title.into(),
+            detail: None,
+            options: vec![],
+            harness: Harness::ClaudeCode,
+            session_id: "s1".into(),
+            app: String::new(),
+            cwd: String::new(),
+            created_at: Utc::now(),
+            closed_at: None,
+            closed_by: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn an_identified_session_keeps_its_own_identity() {
+        for (in_harness, interactive) in [(true, true), (true, false), (false, true)] {
+            assert_eq!(
+                close_authority(Some(sender()), in_harness, interactive, false).unwrap(),
+                Some(sender())
+            );
+        }
+    }
+
+    #[test]
+    fn the_user_is_never_inferred_from_a_failure_to_identify() {
+        // Outside any harness, at a terminal: the user.
+        assert_eq!(close_authority(None, false, true, false).unwrap(), None);
+        // Inside a harness whose session is unknown (hooks missing or ended).
+        let e = close_authority(None, true, true, false).unwrap_err();
+        assert!(e.to_string().contains("can't identify"), "{e}");
+        let e = close_authority(None, true, false, false).unwrap_err();
+        assert!(e.to_string().contains("can't identify"), "{e}");
+        // No harness found, but no terminal either: an undetected agent.
+        let e = close_authority(None, false, false, false).unwrap_err();
+        assert!(e.to_string().contains("needs a terminal"), "{e}");
+        // The MCP tool is for agents and never takes user authority.
+        for (in_harness, interactive) in [(false, true), (true, true), (false, false)] {
+            let e = close_authority(None, in_harness, interactive, true).unwrap_err();
+            assert!(e.to_string().contains("identified local session"), "{e}");
+        }
+    }
+
+    #[test]
+    fn acknowledgements_escape_agent_written_titles() {
+        let nasty = item("pick\u{1b}[2J\u{7}\u{202e}x");
+        for text in [add_ack(&nasty, true), done_ack(&nasty, true)] {
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{7}'),
+                "{text:?}"
+            );
+            assert!(!text.contains('\u{202e}'), "{text:?}");
+            assert!(text.contains("n-0000abcd"));
+        }
+        assert!(done_ack(&nasty, false).contains("was already done"));
     }
 }
