@@ -186,6 +186,68 @@ fn nearest_harness_with(
     None
 }
 
+/// Whether this process runs under an agent harness, as far as inspecting
+/// its ancestors can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ancestry {
+    /// An ancestor is a harness.
+    Harness,
+    /// The walk reached the top of the process tree and no ancestor is one.
+    NoHarness,
+    /// Inspection failed, a Node or Bun title was unreadable, or the tree is
+    /// deeper than the walk goes. Nothing is known either way.
+    Unknown,
+}
+
+/// How far up the process tree [`ancestry`] looks before giving up. A user's
+/// terminal sits well inside this; hitting the limit is `Unknown`.
+const ANCESTRY_DEPTH: usize = 64;
+
+/// Unlike [`nearest_harness`], which answers `None` for "no harness" and for
+/// "couldn't tell" alike, this tells them apart, so a caller that needs
+/// positive proof of no harness (user authority) can fail closed.
+pub fn ancestry() -> Ancestry {
+    ancestry_with(
+        std::os::unix::process::parent_id(),
+        &ps_info,
+        &process_title,
+    )
+}
+
+fn ancestry_with(
+    mut pid: u32,
+    info: &dyn Fn(u32) -> Option<(u32, String, String)>,
+    title: &dyn Fn(u32) -> Option<String>,
+) -> Ancestry {
+    for _ in 0..ANCESTRY_DEPTH {
+        let Some((ppid, _, comm)) = info(pid) else {
+            return Ancestry::Unknown;
+        };
+        let Some(name) = Path::new(&comm)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+        else {
+            return Ancestry::Unknown;
+        };
+        let name = if matches!(name.as_str(), "node" | "bun") {
+            match title(pid) {
+                Some(t) => t,
+                None => return Ancestry::Unknown,
+            }
+        } else {
+            name
+        };
+        if Harness::from_binary(&name).is_some() {
+            return Ancestry::Harness;
+        }
+        if ppid <= 1 {
+            return Ancestry::NoHarness;
+        }
+        pid = ppid;
+    }
+    Ancestry::Unknown
+}
+
 /// An OpenCode session's status from its database row. OpenCode leaves a
 /// session busy when its process dies mid-turn, and one background service can
 /// outlive it, so a running `opencode` doesn't prove this session is working:
@@ -1385,5 +1447,52 @@ mod tests {
         let started = HashMap::from([(42, "Sat Oct 31 10:00:00 2026".to_string())]);
         assert!(is_alive(&new, &started));
         assert!(!is_alive(&old, &started));
+    }
+
+    #[test]
+    fn ancestry_tells_no_harness_from_could_not_tell() {
+        let chain = |n: u32| {
+            move |pid: u32| {
+                // pid 10 -> 11 -> ... -> n -> 1 (the top of the tree)
+                (10..=n).contains(&pid).then(|| {
+                    (
+                        if pid == n { 1 } else { pid + 1 },
+                        "t".into(),
+                        "/bin/zsh".into(),
+                    )
+                })
+            }
+        };
+        let none = |_: u32| None;
+        // Reaches the top with no harness: positively none.
+        assert_eq!(ancestry_with(10, &chain(14), &none), Ancestry::NoHarness);
+        // The chain breaks (ps failed or the process vanished): unknown.
+        assert_eq!(ancestry_with(10, &|_| None, &none), Ancestry::Unknown);
+        assert_eq!(ancestry_with(99, &chain(14), &none), Ancestry::Unknown);
+        // Deeper than the walk goes: unknown, never "none".
+        let deep = (ANCESTRY_DEPTH as u32) + 20;
+        assert_eq!(
+            ancestry_with(10, &chain(10 + deep), &none),
+            Ancestry::Unknown
+        );
+        // A harness anywhere on the way up.
+        let with_harness = |pid: u32| {
+            Some(match pid {
+                10 => (11, "t".into(), "/bin/zsh".into()),
+                _ => (1, "t".into(), "/usr/local/bin/claude".into()),
+            })
+        };
+        assert_eq!(ancestry_with(10, &with_harness, &none), Ancestry::Harness);
+        // An unreadable Node/Bun title may hide a harness: unknown.
+        let node = |_: u32| Some((1, "t".into(), "/usr/bin/node".into()));
+        assert_eq!(ancestry_with(10, &node, &none), Ancestry::Unknown);
+        assert_eq!(
+            ancestry_with(10, &node, &|_| Some("pi".into())),
+            Ancestry::Harness
+        );
+        assert_eq!(
+            ancestry_with(10, &node, &|_| Some("vim".into())),
+            Ancestry::NoHarness
+        );
     }
 }
